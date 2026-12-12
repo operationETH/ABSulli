@@ -22,6 +22,9 @@ from absulli.http.normalizers import (
 log = logging.getLogger(__name__)
 
 DELETED_HISTORY_SESSION_HASHES_KEY = "deleted_history_session_hashes"
+FULL_HISTORY_RECONCILIATION_SECONDS = 15 * 60
+FULL_LIBRARY_RECONCILIATION_SECONDS = 15 * 60
+RECENT_LIBRARY_ITEMS_LIMIT = 50
 
 
 def history_session_hash(session_id: str) -> str:
@@ -59,6 +62,9 @@ class HistoryMonitor:
     def __init__(self, client: AudiobookshelfClient, notifier=None):
         self.client = client
         self.notifier = notifier
+        self._last_full_history_sync: dict[str, float] = {}
+        self._last_full_item_sync: dict[str, float] = {}
+        self._last_full_series_sync: dict[str, float] = {}
 
     def _new_book_baseline_key(self, library_id: str) -> str:
         digest = hashlib.sha256(library_id.encode("utf-8")).hexdigest()[:24]
@@ -100,8 +106,9 @@ class HistoryMonitor:
         value = json.dumps(sorted(series_keys))
         row = db.query(Setting).filter(Setting.key == key).first()
         if row:
-            row.value = value
-            row.updated_at = utcnow()
+            if row.value != value:
+                row.value = value
+                row.updated_at = utcnow()
         else:
             db.add(Setting(key=key, value=value, updated_at=utcnow()))
 
@@ -145,8 +152,9 @@ class HistoryMonitor:
         )
         row = db.query(Setting).filter(Setting.key == key).first()
         if row:
-            row.value = value
-            row.updated_at = utcnow()
+            if row.value != value:
+                row.value = value
+                row.updated_at = utcnow()
         else:
             db.add(Setting(key=key, value=value, updated_at=utcnow()))
 
@@ -261,8 +269,9 @@ class HistoryMonitor:
         value = json.dumps(sorted(collection_ids))
         row = db.query(Setting).filter(Setting.key == key).first()
         if row:
-            row.value = value
-            row.updated_at = utcnow()
+            if row.value != value:
+                row.value = value
+                row.updated_at = utcnow()
         else:
             db.add(Setting(key=key, value=value, updated_at=utcnow()))
 
@@ -292,8 +301,9 @@ class HistoryMonitor:
         )
         row = db.query(Setting).filter(Setting.key == key).first()
         if row:
-            row.value = value
-            row.updated_at = utcnow()
+            if row.value != value:
+                row.value = value
+                row.updated_at = utcnow()
         else:
             db.add(Setting(key=key, value=value, updated_at=utcnow()))
 
@@ -658,8 +668,9 @@ class HistoryMonitor:
         value = json.dumps(sorted(episode_ids))
         row = db.query(Setting).filter(Setting.key == key).first()
         if row:
-            row.value = value
-            row.updated_at = utcnow()
+            if row.value != value:
+                row.value = value
+                row.updated_at = utcnow()
         else:
             db.add(Setting(key=key, value=value, updated_at=utcnow()))
 
@@ -848,11 +859,17 @@ class HistoryMonitor:
                 continue
             existing = existing_map.get(library_id)
             if existing:
+                changed = False
                 for key, value in library.items():
-                    setattr(existing, key, value)
-                existing.is_active = True
-                existing.archived_at = None
-                existing.updated_at = now
+                    if getattr(existing, key) != value:
+                        setattr(existing, key, value)
+                        changed = True
+                if not existing.is_active or existing.archived_at is not None:
+                    existing.is_active = True
+                    existing.archived_at = None
+                    changed = True
+                if changed:
+                    existing.updated_at = now
             else:
                 existing = Library(
                     **library,
@@ -970,6 +987,12 @@ class HistoryMonitor:
 
         while page < max_pages:
             payload = await self._get_library_items_page(library.abs_library_id, page=page, limit=limit)
+            if not isinstance(payload, list) and not (
+                isinstance(payload, dict)
+                and any(isinstance(payload.get(key), list) for key in ("results", "items", "libraryItems"))
+            ):
+                log.warning("Library item sync returned an invalid page for %s", library.name)
+                return items, total, False
             page_items = normalize_media_item_payload(payload, library.abs_library_id, library.name)
             if total is None:
                 total = self._payload_total(payload)
@@ -1024,12 +1047,18 @@ class HistoryMonitor:
         log.warning("Stopped series sync for %s after %s page(s)", library.name, max_pages)
         return rows, False
 
-    async def sync_series(self, db: Session, libraries: list[Library]) -> int:
+    async def sync_series(self, db: Session, libraries: list[Library], *, incremental: bool = False) -> int:
         detected = 0
         new_series: list[dict] = []
         series_additions: list[dict] = []
+        completed_full_syncs: set[str] = set()
         for library in libraries:
             if str(library.media_type or "").strip().lower() != "book":
+                continue
+            last_full_sync = self._last_full_series_sync.get(library.abs_library_id)
+            if incremental and last_full_sync is not None and (
+                time.monotonic() - last_full_sync < FULL_LIBRARY_RECONCILIATION_SECONDS
+            ):
                 continue
             try:
                 rows, complete = await self._fetch_library_series(library)
@@ -1038,6 +1067,7 @@ class HistoryMonitor:
                 continue
             if not complete:
                 continue
+            completed_full_syncs.add(library.abs_library_id)
 
             current_series: dict[str, dict] = {}
             current_membership: dict[str, set[str]] = {}
@@ -1125,35 +1155,64 @@ class HistoryMonitor:
         db.commit()
         await self._notify_new_series(db, new_series)
         await self._notify_books_added_to_series(db, series_additions)
+        if incremental:
+            finished_at = time.monotonic()
+            for library_id in completed_full_syncs:
+                self._last_full_series_sync[library_id] = finished_at
         return detected
 
-    async def _fetch_user_history_rows(self, user_id: str, items_per_page: int = 50) -> list[dict]:
+    async def _fetch_user_history_rows(
+        self, user_id: str, items_per_page: int = 50, max_pages: int = 100,
+        *, return_complete: bool = False,
+    ) -> list[dict] | tuple[list[dict], bool]:
         rows: list[dict] = []
         page = 0
-        max_pages = 100
+        complete = False
         while page < max_pages:
             payload = await self._get_user_history_page(user_id, page, items_per_page)
             page_rows = normalize_history_payload(payload)
             rows.extend(page_rows)
-            if not self._payload_has_next_page(payload, page=page, row_count=len(page_rows), items_per_page=items_per_page, loaded_count=len(rows)):
+            if not self._payload_has_next_page(
+                payload, page=page, row_count=len(page_rows),
+                items_per_page=items_per_page, loaded_count=len(rows),
+            ):
+                complete = True
                 break
             page += 1
-        return rows
+        if not complete and max_pages > 1:
+            log.warning("History sync for user %s reached its %s-page limit", user_id, max_pages)
+        return (rows, complete) if return_complete else rows
 
-    async def sync_recent_items(self, db: Session, libraries: list[Library]) -> int:
+    async def sync_recent_items(self, db: Session, libraries: list[Library], *, incremental: bool = False) -> int:
         started = time.perf_counter()
         imported = 0
         new_books: list[dict] = []
         new_podcasts: list[dict] = []
         new_podcast_episodes: list[dict] = []
+        completed_full_syncs: set[str] = set()
         request_limit = 5000
         for library in libraries:
             library_started = time.perf_counter()
+            last_full_sync = self._last_full_item_sync.get(library.abs_library_id)
+            full_scan = not incremental or last_full_sync is None or (
+                time.monotonic() - last_full_sync >= FULL_LIBRARY_RECONCILIATION_SECONDS
+            )
             try:
-                items, total, full_library_loaded = await self._fetch_library_items(library, request_limit)
+                if full_scan:
+                    items, total, full_library_loaded = await self._fetch_library_items(library, request_limit)
+                else:
+                    payload = await self._get_library_items_page(
+                        library.abs_library_id, page=0, limit=RECENT_LIBRARY_ITEMS_LIMIT
+                    )
+                    items = normalize_media_item_payload(payload, library.abs_library_id, library.name)
+                    total = self._payload_total(payload)
+                    full_library_loaded = False
             except Exception as exc:
                 log.debug("Recent item sync failed for %s: %s", library.name, exc)
                 continue
+
+            if full_scan and full_library_loaded:
+                completed_full_syncs.add(library.abs_library_id)
 
             current_ids = {item["abs_item_id"] for item in items if item.get("abs_item_id")}
             existing_map = self._media_items_by_abs_id(db, current_ids)
@@ -1164,7 +1223,7 @@ class HistoryMonitor:
             podcast_baseline_complete = self._new_podcast_baseline_complete(db, library.abs_library_id) if is_podcast_library else False
             now = utcnow()
 
-            if total is not None:
+            if total is not None and library.item_count != max(total, 0):
                 library.item_count = max(total, 0)
                 library.updated_at = now
 
@@ -1176,9 +1235,13 @@ class HistoryMonitor:
                 stored_item = {key: value for key, value in item.items() if key in media_item_fields}
                 existing = existing_map.get(item_id)
                 if existing:
+                    changed = False
                     for key, value in stored_item.items():
-                        setattr(existing, key, value)
-                    existing.updated_at = now
+                        if getattr(existing, key) != value:
+                            setattr(existing, key, value)
+                            changed = True
+                    if changed:
+                        existing.updated_at = now
                 else:
                     existing = MediaItem(**stored_item, updated_at=now)
                     db.add(existing)
@@ -1206,13 +1269,11 @@ class HistoryMonitor:
                 else:
                     self._clear_podcast_episode_baselines(db, items)
 
-            if current_ids and full_library_loaded:
-                deleted = (
-                    db.query(MediaItem)
-                    .filter(MediaItem.library_id == library.abs_library_id)
-                    .filter(~MediaItem.abs_item_id.in_(current_ids))
-                    .delete(synchronize_session=False)
-                )
+            if full_scan and full_library_loaded and (current_ids or total == 0):
+                stale_items = db.query(MediaItem).filter(MediaItem.library_id == library.abs_library_id)
+                if current_ids:
+                    stale_items = stale_items.filter(~MediaItem.abs_item_id.in_(current_ids))
+                deleted = stale_items.delete(synchronize_session=False)
                 if deleted:
                     log.info("Pruned %s deleted media item(s) from library %s", deleted, library.name)
 
@@ -1229,6 +1290,10 @@ class HistoryMonitor:
         await self._notify_new_books(db, new_books)
         await self._notify_new_podcasts(db, new_podcasts)
         await self._notify_new_podcast_episodes(db, new_podcast_episodes)
+        if incremental:
+            finished_at = time.monotonic()
+            for library_id in completed_full_syncs:
+                self._last_full_item_sync[library_id] = finished_at
         elapsed = time.perf_counter() - started
         if elapsed >= 2:
             log.info("Recent item sync completed in %.2fs (%s imported)", elapsed, imported)
@@ -1264,18 +1329,27 @@ class HistoryMonitor:
         started = time.perf_counter()
         users = await self.sync_users(db)
         libraries = await self.sync_libraries(db)
-        await self.sync_recent_items(db, libraries)
-        await self.sync_series(db, libraries)
+        await self.sync_recent_items(db, libraries, incremental=True)
+        await self.sync_series(db, libraries, incremental=True)
         await self.sync_collections(db, libraries)
         usernames = friendly_names(db)
         library_map = self._libraries_by_abs_id(db)
 
         imported = 0
+        completed_full_sync_users: set[str] = set()
         for user in users:
             if not user.abs_user_id or user.abs_user_id == "unknown":
                 continue
+            last_full_sync = self._last_full_history_sync.get(user.abs_user_id)
+            full_sync = (
+                last_full_sync is None
+                or time.monotonic() - last_full_sync >= FULL_HISTORY_RECONCILIATION_SECONDS
+            )
             try:
-                rows = await self._fetch_user_history_rows(user.abs_user_id)
+                rows, history_complete = await self._fetch_user_history_rows(
+                    user.abs_user_id, max_pages=100 if full_sync else 1,
+                    return_complete=True,
+                )
             except Exception as exc:
                 log.warning("History sync failed for user %s: %s", user.username, exc)
                 continue
@@ -1328,6 +1402,9 @@ class HistoryMonitor:
                         existing_map[session_id] = existing
                     imported += 1
 
+            if full_sync and history_complete:
+                completed_full_sync_users.add(user.abs_user_id)
+
             user_elapsed = time.perf_counter() - user_started
             if user_elapsed >= 2:
                 log.info(
@@ -1338,6 +1415,9 @@ class HistoryMonitor:
                 )
 
         db.commit()
+        full_sync_finished_at = time.monotonic()
+        for user_id in completed_full_sync_users:
+            self._last_full_history_sync[user_id] = full_sync_finished_at
         elapsed = time.perf_counter() - started
         if elapsed >= 2:
             log.info("History poll completed in %.2fs (%s imported)", elapsed, imported)

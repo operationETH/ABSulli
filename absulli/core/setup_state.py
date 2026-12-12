@@ -103,11 +103,13 @@ def set_setup_setting(key: str, value: str) -> None:
     with SessionLocal() as db:
         row = db.query(Setting).filter(Setting.key == key).first()
         if row:
-            row.value = value
-            row.updated_at = now
+            if row.value != value:
+                row.value = value
+                row.updated_at = now
+                db.commit()
         else:
             db.add(Setting(key=key, value=value, updated_at=now))
-        db.commit()
+            db.commit()
 
     _cache_set(key, value)
 
@@ -117,14 +119,19 @@ def set_setup_settings(values: dict[str, str]) -> None:
     now = utcnow()
     with SessionLocal() as db:
         existing = {row.key: row for row in db.query(Setting).filter(Setting.key.in_(values)).all()}
+        changed = False
         for key, value in values.items():
             row = existing.get(key)
             if row:
-                row.value = value
-                row.updated_at = now
+                if row.value != value:
+                    row.value = value
+                    row.updated_at = now
+                    changed = True
             else:
                 db.add(Setting(key=key, value=value, updated_at=now))
-        db.commit()
+                changed = True
+        if changed:
+            db.commit()
 
     for key, value in values.items():
         _cache_set(key, value)

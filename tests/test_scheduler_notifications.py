@@ -73,3 +73,60 @@ def test_refresh_update_status_runs_in_thread(monkeypatch):
     asyncio.run(scheduler.refresh_update_status())
 
     assert calls == [(scheduler_module.refresh_update_status, (scheduler.settings, scheduler_module.__version__))]
+
+
+def test_steady_reachability_persists_timestamp_at_most_every_interval(monkeypatch):
+    store = {"abs_reachable": "true"}
+    writes = []
+    clock = [1000.0]
+
+    def fake_set(key, value):
+        writes.append(key)
+        store[key] = value
+
+    monkeypatch.setattr(scheduler_module, "get_setup_setting", lambda key, default="": store.get(key, default))
+    monkeypatch.setattr(scheduler_module, "set_setup_setting", fake_set)
+    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: clock[0])
+    scheduler = make_scheduler()
+    db = object()
+
+    for _ in range(10):
+        asyncio.run(scheduler._record_abs_reachable(db, True))
+        clock[0] += 15
+    assert writes == ["abs_last_success_at"]
+
+    clock[0] += scheduler_module.REACHABILITY_TIMESTAMP_PERSIST_SECONDS
+    asyncio.run(scheduler._record_abs_reachable(db, True))
+    assert writes == ["abs_last_success_at", "abs_last_success_at"]
+    assert scheduler.notifier.calls == []
+
+
+def test_reachability_transition_persists_state_and_timestamp_immediately(monkeypatch):
+    store = {"abs_reachable": "true"}
+    writes = []
+    clock = [1000.0]
+
+    def fake_set(key, value):
+        writes.append(key)
+        store[key] = value
+
+    monkeypatch.setattr(scheduler_module, "get_setup_setting", lambda key, default="": store.get(key, default))
+    monkeypatch.setattr(scheduler_module, "set_setup_setting", fake_set)
+    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: clock[0])
+    scheduler = make_scheduler()
+    db = object()
+
+    asyncio.run(scheduler._record_abs_reachable(db, True))
+    clock[0] += 15
+    asyncio.run(scheduler._record_abs_reachable(db, False))
+    clock[0] += 15
+    asyncio.run(scheduler._record_abs_reachable(db, True))
+
+    assert writes == [
+        "abs_last_success_at",
+        "abs_reachable",
+        "abs_last_failure_at",
+        "abs_reachable",
+        "abs_last_success_at",
+    ]
+    assert store["abs_reachable"] == "true"

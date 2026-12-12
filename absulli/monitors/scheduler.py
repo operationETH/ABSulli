@@ -21,6 +21,8 @@ from absulli.web.update_check import CACHE_TTL_SECONDS, refresh_update_status
 
 log = logging.getLogger(__name__)
 
+REACHABILITY_TIMESTAMP_PERSIST_SECONDS = 5 * 60
+
 JOB_SCHEDULES = {
     "activity_poll": {
         "field": "abs_poll_interval",
@@ -211,11 +213,18 @@ class AbsulliScheduler:
         try:
             previous = get_setup_setting("abs_reachable", "")
             current = "true" if reachable else "false"
-            set_setup_setting("abs_reachable", current)
-            if reachable:
-                set_setup_setting("abs_last_success_at", utcnow_iso())
-            else:
-                set_setup_setting("abs_last_failure_at", utcnow_iso())
+            if previous != current:
+                set_setup_setting("abs_reachable", current)
+            timestamp_key = "abs_last_success_at" if reachable else "abs_last_failure_at"
+            persisted_at = self.__dict__.setdefault("_reachability_persisted_at", {})
+            last_persisted = persisted_at.get(timestamp_key)
+            if (
+                previous != current
+                or last_persisted is None
+                or time.monotonic() - last_persisted >= REACHABILITY_TIMESTAMP_PERSIST_SECONDS
+            ):
+                set_setup_setting(timestamp_key, utcnow_iso())
+                persisted_at[timestamp_key] = time.monotonic()
             if previous == "true" and not reachable:
                 await self.notifier.notify(
                     db,
