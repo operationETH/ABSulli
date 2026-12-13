@@ -1162,7 +1162,7 @@ class HistoryMonitor:
         return detected
 
     async def _fetch_user_history_rows(
-        self, user_id: str, items_per_page: int = 50, max_pages: int = 100,
+        self, user_id: str, items_per_page: int = 1000, max_pages: int = 100,
         *, return_complete: bool = False,
     ) -> list[dict] | tuple[list[dict], bool]:
         rows: list[dict] = []
@@ -1190,7 +1190,7 @@ class HistoryMonitor:
         new_podcasts: list[dict] = []
         new_podcast_episodes: list[dict] = []
         completed_full_syncs: set[str] = set()
-        request_limit = 5000
+        request_limit = 500
         for library in libraries:
             library_started = time.perf_counter()
             last_full_sync = self._last_full_item_sync.get(library.abs_library_id)

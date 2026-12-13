@@ -228,8 +228,8 @@ def test_poll_syncs_reference_data_imports_history_and_enriches_from_media_items
     assert history.duration_seconds == 120
     assert history.current_time == 300
     assert history.progress == 50
-    assert client.calls["get_library_items"] == [("lib-1", 5000)]
-    assert client.calls["get_user_listening_sessions"] == [("user-1", 50, 0)]
+    assert client.calls["get_library_items"] == [("lib-1", 500)]
+    assert client.calls["get_user_listening_sessions"] == [("user-1", 1000, 0)]
     db.close()
 
 
@@ -374,7 +374,7 @@ def test_poll_skips_unknown_users_and_continues_when_one_user_history_fails():
     assert imported == 1
     assert db.query(ListeningHistory).count() == 1
     assert db.query(ListeningHistory).one().abs_user_id == "user-1"
-    assert client.calls["get_user_listening_sessions"] == [("user-1", 50, 0), ("user-2", 50, 0)]
+    assert client.calls["get_user_listening_sessions"] == [("user-1", 1000, 0), ("user-2", 1000, 0)]
     db.close()
 
 
@@ -2174,7 +2174,7 @@ def test_poll_reconciles_all_history_then_reads_first_page_between_full_syncs():
         assert asyncio.run(monitor.poll(db)) == 0
 
     assert client.calls["get_user_listening_sessions"] == [
-        ("user-1", 50, 0), ("user-1", 50, 1), ("user-1", 50, 0)
+        ("user-1", 1000, 0), ("user-1", 1000, 1), ("user-1", 1000, 0)
     ]
 
     client.sessions["user-1"][1] = {
@@ -2189,7 +2189,7 @@ def test_poll_reconciles_all_history_then_reads_first_page_between_full_syncs():
         assert asyncio.run(monitor.poll(db)) == 0
     assert db.query(ListeningHistory).filter_by(abs_session_id="older").one().duration_seconds == 240
     assert client.calls["get_user_listening_sessions"][-3:] == [
-        ("user-1", 50, 0), ("user-1", 50, 0), ("user-1", 50, 1)
+        ("user-1", 1000, 0), ("user-1", 1000, 0), ("user-1", 1000, 1)
     ]
     db.close()
 
@@ -2211,7 +2211,7 @@ def test_failed_full_history_sync_is_retried_on_next_poll():
         assert asyncio.run(monitor.poll(db)) == 1
     assert monitor._last_full_history_sync["user-1"] == 1060
     assert client.calls["get_user_listening_sessions"] == [
-        ("user-1", 50, 0), ("user-1", 50, 0)
+        ("user-1", 1000, 0), ("user-1", 1000, 0)
     ]
     db.close()
 
@@ -2239,7 +2239,7 @@ def test_incremental_library_scan_preserves_old_items_until_full_reconciliation(
 
     asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
     assert db.query(MediaItem).count() == 2
-    assert client.calls["get_library_items"][-1] == ("lib-1", 5000, 0)
+    assert client.calls["get_library_items"][-1] == ("lib-1", 500, 0)
 
     older_changed = media_item_row(id="item-2", media={"metadata": {"title": "Older updated"}})
     client.library_items["lib-1"] = [original, older_changed]
@@ -2251,7 +2251,7 @@ def test_incremental_library_scan_preserves_old_items_until_full_reconciliation(
 
     clock[0] += 900
     asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
-    assert client.calls["get_library_items"][-1] == ("lib-1", 5000, 0)
+    assert client.calls["get_library_items"][-1] == ("lib-1", 500, 0)
     assert db.query(MediaItem).filter_by(abs_item_id="item-2").one().title == "Older updated"
 
     client.library_items["lib-1"] = [original]
@@ -2392,4 +2392,60 @@ def test_empty_library_without_total_does_not_delete_existing_items():
     monitor = HistoryMonitor(FakeClient(library_items={"lib-1": {"results": []}}))
     asyncio.run(monitor.sync_recent_items(db, [library], incremental=False))
     assert db.query(MediaItem).count() == 1
+    db.close()
+
+
+def test_full_library_sync_requests_500_items_per_page_across_multiple_pages():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add(library)
+    db.commit()
+
+    class PagedClient(FakeClient):
+        async def get_library_items(self, library_id, limit=500, page=0):
+            self.calls["get_library_items"].append((library_id, limit, page))
+            start = page * limit
+            end = min(start + limit, 1201)
+            return {
+                "results": [media_item_row(id=f"book-{i}") for i in range(start, end)],
+                "total": 1201,
+            }
+
+    client = PagedClient()
+    monitor = HistoryMonitor(client)
+    assert asyncio.run(monitor.sync_recent_items(db, [library])) == 1201
+    assert db.query(MediaItem).count() == 1201
+    assert client.calls["get_library_items"] == [
+        ("lib-1", 500, 0),
+        ("lib-1", 500, 1),
+        ("lib-1", 500, 2),
+    ]
+    db.close()
+
+
+def test_full_history_sync_imports_20000_sessions_then_uses_one_incremental_page():
+    db = make_db()
+
+    class PagedClient(FakeClient):
+        async def get_user_listening_sessions(self, user_id, items_per_page=50, page=0):
+            self.calls["get_user_listening_sessions"].append((user_id, items_per_page, page))
+            start = page * items_per_page
+            stop = min(start + items_per_page, 20000)
+            return {
+                "sessions": [history_row(id=f"session-{i}") for i in range(start, stop)],
+                "total": 20000,
+            }
+
+    client = PagedClient(users=users_payload(user_row()))
+    monitor = HistoryMonitor(client)
+
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000):
+        assert asyncio.run(monitor.poll(db)) == 20000
+        assert monitor._last_full_history_sync["user-1"] == 1000
+        assert db.query(ListeningHistory).count() == 20000
+        assert asyncio.run(monitor.poll(db)) == 0
+
+    assert client.calls["get_user_listening_sessions"] == [
+        ("user-1", 1000, page) for page in range(20)
+    ] + [("user-1", 1000, 0)]
     db.close()
