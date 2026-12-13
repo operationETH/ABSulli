@@ -425,3 +425,37 @@ def test_cover_cache_prunes_only_after_write_interval(tmp_path, monkeypatch):
 
     assert calls == [tmp_path, tmp_path]
     assert cache._writes_since_prune == 1
+
+
+def test_cover_requests_release_database_before_upstream_await(monkeypatch):
+    client, db = make_client(monkeypatch)
+    try:
+        db.add(Library(abs_library_id="lib-1", name="Audiobooks"))
+        db.add(MediaItem(abs_item_id="item-1", title="Known Book", author_id="author-1", author="Known Author"))
+        db.commit()
+
+        original_item_cover = FakeCoverClient.get_item_cover
+        original_author_image = FakeCoverClient.get_author_image
+        original_find_author = FakeCoverClient.find_author_in_libraries
+
+        async def assert_item_connection_released(self, **kwargs):
+            assert not db.in_transaction(), "Database session retained a transaction during item cover HTTP request"
+            return await original_item_cover(self, **kwargs)
+
+        async def assert_author_connection_released(self, **kwargs):
+            assert not db.in_transaction(), "Database session retained a transaction during author cover HTTP request"
+            return await original_author_image(self, **kwargs)
+
+        async def assert_lookup_connection_released(self, author_name, library_ids):
+            assert not db.in_transaction(), "Database session retained a transaction during remote author lookup"
+            return await original_find_author(self, author_name, library_ids)
+
+        monkeypatch.setattr(FakeCoverClient, "get_item_cover", assert_item_connection_released)
+        monkeypatch.setattr(FakeCoverClient, "get_author_image", assert_author_connection_released)
+        monkeypatch.setattr(FakeCoverClient, "find_author_in_libraries", assert_lookup_connection_released)
+
+        assert client.get("/covers/items/item-1?width=317").status_code == 200
+        assert client.get("/covers/authors/author-1?width=319").status_code == 200
+        assert client.get("/covers/authors/by-name/Known%20Author?width=321").status_code == 200
+    finally:
+        db.close()

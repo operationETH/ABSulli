@@ -644,7 +644,11 @@ async def item_cover(
     db: Session = Depends(get_db),
 ):
     item_id = validate_cover_id(item_id, "item")
-    if not media_item_exists(db, item_id):
+    try:
+        item_found = media_item_exists(db, item_id)
+    finally:
+        db.close()
+    if not item_found:
         raise HTTPException(status_code=404, detail="Cover not found")
 
     width = clamp_image_dimension(width, default=300) or 300
@@ -729,15 +733,19 @@ async def author_cover_by_name(
         return cached_response
 
     try:
+        library_ids = [
+            row[0]
+            for row in (
+                db.query(Library.abs_library_id)
+                .filter(Library.is_active.is_(True))
+                .all()
+            )
+        ]
+    finally:
+        db.close()
+
+    try:
         async with AudiobookshelfClient(settings) as client:
-            library_ids = [
-                row[0]
-                for row in (
-                    db.query(Library.abs_library_id)
-                    .filter(Library.is_active.is_(True))
-                    .all()
-                )
-            ]
             author_payload = await client.find_author_in_libraries(author_name, library_ids)
             author_id = author_payload_value(author_payload, "id", "authorId", "_id", "asin")
             if not author_id:
@@ -784,7 +792,11 @@ async def author_cover(
     db: Session = Depends(get_db),
 ):
     author_id = validate_cover_id(author_id, "author")
-    if not author_exists(db, author_id):
+    try:
+        author_found = author_exists(db, author_id)
+    finally:
+        db.close()
+    if not author_found:
         raise HTTPException(status_code=404, detail="Author image not found")
 
     width = clamp_image_dimension(width, default=420) or 420
