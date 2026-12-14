@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -227,8 +228,8 @@ def test_poll_syncs_reference_data_imports_history_and_enriches_from_media_items
     assert history.duration_seconds == 120
     assert history.current_time == 300
     assert history.progress == 50
-    assert client.calls["get_library_items"] == [("lib-1", 5000)]
-    assert client.calls["get_user_listening_sessions"] == [("user-1", 50, 0)]
+    assert client.calls["get_library_items"] == [("lib-1", 500)]
+    assert client.calls["get_user_listening_sessions"] == [("user-1", 1000, 0)]
     db.close()
 
 
@@ -373,7 +374,7 @@ def test_poll_skips_unknown_users_and_continues_when_one_user_history_fails():
     assert imported == 1
     assert db.query(ListeningHistory).count() == 1
     assert db.query(ListeningHistory).one().abs_user_id == "user-1"
-    assert client.calls["get_user_listening_sessions"] == [("user-1", 50, 0), ("user-2", 50, 0)]
+    assert client.calls["get_user_listening_sessions"] == [("user-1", 1000, 0), ("user-2", 1000, 0)]
     db.close()
 
 
@@ -2092,4 +2093,359 @@ def test_disabling_podcast_episode_notifications_clears_existing_baseline(monkey
     asyncio.run(monitor.sync_recent_items(db, [library]))
 
     assert monitor._podcast_episode_baseline(db, "podcast-1") is None
+    db.close()
+
+
+def test_repeated_unchanged_history_poll_avoids_sql_updates():
+    from sqlalchemy import event
+
+    db = make_db()
+    client = FakeClient(
+        users=users_payload(user_row()),
+        libraries=libraries_payload(library_row()),
+        library_items={"lib-1": items_payload(media_item_row(), total=1)},
+        sessions={"user-1": sessions_payload(history_row())},
+    )
+    monitor = HistoryMonitor(client)
+    assert asyncio.run(monitor.poll(db)) == 1
+
+    library = db.query(Library).filter_by(abs_library_id="lib-1").one()
+    item = db.query(MediaItem).filter_by(abs_item_id="item-1").one()
+    original_library_updated_at = library.updated_at
+    original_item_updated_at = item.updated_at
+
+    writes = []
+
+    def capture_sql(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith(("UPDATE ", "INSERT ")):
+            writes.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", capture_sql)
+    try:
+        assert asyncio.run(monitor.poll(db)) == 0
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_sql)
+
+    db.refresh(library)
+    db.refresh(item)
+    assert library.updated_at == original_library_updated_at
+    assert item.updated_at == original_item_updated_at
+    assert writes == []
+    db.close()
+
+
+def test_changed_media_metadata_updates_timestamp():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add(library)
+    db.commit()
+    client = FakeClient(library_items={"lib-1": items_payload(media_item_row(), total=1)})
+    monitor = HistoryMonitor(client)
+    assert asyncio.run(monitor.sync_recent_items(db, [library])) == 1
+    item = db.query(MediaItem).filter_by(abs_item_id="item-1").one()
+    original = item.updated_at
+
+    client.library_items["lib-1"] = items_payload(media_item_row(media={
+        "metadata": {"title": "Changed Title", "authors": [{"id": "author-1", "name": "Vince Flynn"}]},
+        "duration": 3600,
+    }), total=1)
+    assert asyncio.run(monitor.sync_recent_items(db, [library])) == 0
+    db.refresh(item)
+    assert item.title == "Changed Title"
+    assert item.updated_at >= original
+    db.close()
+
+
+def test_poll_reconciles_all_history_then_reads_first_page_between_full_syncs():
+    db = make_db()
+    client = FakeClient(
+        users=users_payload(user_row()),
+        sessions={
+            "user-1": {
+                0: {"sessions": [history_row(id="newest")], "totalPages": 2},
+                1: {"sessions": [history_row(id="older", timeListening=120)], "totalPages": 2},
+            }
+        },
+    )
+    monitor = HistoryMonitor(client)
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000):
+        assert asyncio.run(monitor.poll(db)) == 2
+        assert asyncio.run(monitor.poll(db)) == 0
+
+    assert client.calls["get_user_listening_sessions"] == [
+        ("user-1", 1000, 0), ("user-1", 1000, 1), ("user-1", 1000, 0)
+    ]
+
+    client.sessions["user-1"][1] = {
+        "sessions": [history_row(id="older", timeListening=240)],
+        "totalPages": 2,
+    }
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000 + 899):
+        assert asyncio.run(monitor.poll(db)) == 0
+    assert db.query(ListeningHistory).filter_by(abs_session_id="older").one().duration_seconds == 120
+
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000 + 900):
+        assert asyncio.run(monitor.poll(db)) == 0
+    assert db.query(ListeningHistory).filter_by(abs_session_id="older").one().duration_seconds == 240
+    assert client.calls["get_user_listening_sessions"][-3:] == [
+        ("user-1", 1000, 0), ("user-1", 1000, 0), ("user-1", 1000, 1)
+    ]
+    db.close()
+
+
+def test_failed_full_history_sync_is_retried_on_next_poll():
+    db = make_db()
+    client = FakeClient(
+        users=users_payload(user_row()),
+        sessions={"user-1": {0: {"sessions": [history_row()], "totalPages": 1}}},
+        fail_sessions_for={"user-1"},
+    )
+    monitor = HistoryMonitor(client)
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000):
+        assert asyncio.run(monitor.poll(db)) == 0
+    assert "user-1" not in monitor._last_full_history_sync
+
+    client.fail_sessions_for.clear()
+    with patch("absulli.monitors.history.time.monotonic", return_value=1060):
+        assert asyncio.run(monitor.poll(db)) == 1
+    assert monitor._last_full_history_sync["user-1"] == 1060
+    assert client.calls["get_user_listening_sessions"] == [
+        ("user-1", 1000, 0), ("user-1", 1000, 0)
+    ]
+    db.close()
+
+
+def test_incremental_library_scan_preserves_old_items_until_full_reconciliation(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("absulli.monitors.history.time.monotonic", lambda: clock[0])
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add(library)
+    db.commit()
+
+    class PagedClient(FakeClient):
+        async def get_library_items(self, library_id, limit=5000, page=0):
+            self.calls["get_library_items"].append((library_id, limit, page))
+            rows = self.library_items[library_id]
+            if limit == 50:
+                return items_payload(rows[0], total=len(rows))
+            return items_payload(*rows, total=len(rows))
+
+    original = media_item_row(id="item-1", media={"metadata": {"title": "Original"}})
+    older = media_item_row(id="item-2", media={"metadata": {"title": "Older"}})
+    client = PagedClient(library_items={"lib-1": [original, older]})
+    monitor = HistoryMonitor(client)
+
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert db.query(MediaItem).count() == 2
+    assert client.calls["get_library_items"][-1] == ("lib-1", 500, 0)
+
+    older_changed = media_item_row(id="item-2", media={"metadata": {"title": "Older updated"}})
+    client.library_items["lib-1"] = [original, older_changed]
+    clock[0] += 60
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert client.calls["get_library_items"][-1] == ("lib-1", 50, 0)
+    assert db.query(MediaItem).filter_by(abs_item_id="item-2").one().title == "Older"
+    assert db.query(MediaItem).count() == 2
+
+    clock[0] += 900
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert client.calls["get_library_items"][-1] == ("lib-1", 500, 0)
+    assert db.query(MediaItem).filter_by(abs_item_id="item-2").one().title == "Older updated"
+
+    client.library_items["lib-1"] = [original]
+    clock[0] += 60
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert db.query(MediaItem).count() == 2
+    clock[0] += 900
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert db.query(MediaItem).count() == 1
+    db.close()
+
+
+def test_incremental_series_scan_defers_changes_until_full_reconciliation(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("absulli.monitors.history.time.monotonic", lambda: clock[0])
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add(library)
+    db.commit()
+    client = FakeClient(series={"lib-1": series_payload(series_row(), total=1)})
+    monitor = HistoryMonitor(client)
+
+    asyncio.run(monitor.sync_series(db, [library], incremental=True))
+    assert len(client.calls["get_library_series"]) == 1
+    client.series["lib-1"] = series_payload(series_row(), series_row("series-2", "New series"), total=2)
+    clock[0] += 60
+    asyncio.run(monitor.sync_series(db, [library], incremental=True))
+    assert len(client.calls["get_library_series"]) == 1
+    assert "id:series-2" not in monitor._new_series_baseline(db, "lib-1")
+
+    clock[0] += 900
+    asyncio.run(monitor.sync_series(db, [library], incremental=True))
+    assert len(client.calls["get_library_series"]) == 2
+    assert "id:series-2" in monitor._new_series_baseline(db, "lib-1")
+    db.close()
+
+
+def test_failed_incremental_series_full_scan_retries_on_next_poll(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("absulli.monitors.history.time.monotonic", lambda: clock[0])
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add(library)
+    db.commit()
+    client = FakeClient(fail_series_for={"lib-1"})
+    monitor = HistoryMonitor(client)
+
+    asyncio.run(monitor.sync_series(db, [library], incremental=True))
+    assert len(client.calls["get_library_series"]) == 1
+    clock[0] += 60
+    client.fail_series_for.clear()
+    asyncio.run(monitor.sync_series(db, [library], incremental=True))
+    assert len(client.calls["get_library_series"]) == 2
+    db.close()
+
+
+def test_missing_library_item_count_does_not_reset_existing_total():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book", item_count=973)
+    db.add(library)
+    db.commit()
+    original_updated_at = library.updated_at
+    payload = libraries_payload({"id": "lib-1", "name": "Audiobooks", "mediaType": "book"})
+    monitor = HistoryMonitor(FakeClient(libraries=payload))
+    asyncio.run(monitor.sync_libraries(db))
+    db.refresh(library)
+    assert library.item_count == 973
+    assert library.updated_at == original_updated_at
+    db.close()
+
+
+def test_explicit_zero_library_item_count_is_preserved_by_normalizer():
+    from absulli.http.normalizers import normalize_library_payload
+
+    rows = normalize_library_payload(libraries_payload(
+        {"id": "empty", "name": "Empty", "mediaType": "book", "numItems": 0},
+        {"id": "unknown", "name": "Unknown Count", "mediaType": "book"},
+    ))
+    assert rows[0]["item_count"] == 0
+    assert "item_count" not in rows[1]
+
+
+def test_complete_empty_library_prunes_stale_items_but_partial_does_not():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book", item_count=1)
+    db.add(library)
+    db.add(MediaItem(abs_item_id="stale", library_id="lib-1", title="Old"))
+    db.commit()
+    client = FakeClient(library_items={"lib-1": {"results": [], "total": 0}})
+    monitor = HistoryMonitor(client)
+    monitor._last_full_item_sync["lib-1"] = float("inf")
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert db.query(MediaItem).count() == 1
+    assert library.item_count == 0
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=False))
+    assert db.query(MediaItem).count() == 0
+    db.close()
+
+
+def test_invalid_empty_library_page_cannot_prune_items():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add_all([library, MediaItem(abs_item_id="stale", library_id="lib-1", title="Old")])
+    db.commit()
+    client = FakeClient(library_items={"lib-1": {"unexpected": []}})
+    monitor = HistoryMonitor(client)
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=True))
+    assert db.query(MediaItem).count() == 1
+    assert "lib-1" not in monitor._last_full_item_sync
+    db.close()
+
+
+def test_history_page_cap_does_not_mark_full_sync_complete():
+    db = make_db()
+    client = FakeClient(users=users_payload(user_row()), sessions={
+        "user-1": {
+            page: {"sessions": [history_row(id="first")], "totalPages": 101}
+            for page in range(100)
+        }
+    })
+    monitor = HistoryMonitor(client)
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000):
+        assert asyncio.run(monitor.poll(db)) == 1
+    assert "user-1" not in monitor._last_full_history_sync
+    assert len(client.calls["get_user_listening_sessions"]) == 100
+    client.sessions["user-1"] = {0: {"sessions": [history_row(id="first")], "totalPages": 1}}
+    with patch("absulli.monitors.history.time.monotonic", return_value=1060):
+        assert asyncio.run(monitor.poll(db)) == 0
+    assert monitor._last_full_history_sync["user-1"] == 1060
+    db.close()
+
+
+def test_empty_library_without_total_does_not_delete_existing_items():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add_all([library, MediaItem(abs_item_id="stale", library_id="lib-1", title="Old")])
+    db.commit()
+    monitor = HistoryMonitor(FakeClient(library_items={"lib-1": {"results": []}}))
+    asyncio.run(monitor.sync_recent_items(db, [library], incremental=False))
+    assert db.query(MediaItem).count() == 1
+    db.close()
+
+
+def test_full_library_sync_requests_500_items_per_page_across_multiple_pages():
+    db = make_db()
+    library = Library(abs_library_id="lib-1", name="Audiobooks", media_type="book")
+    db.add(library)
+    db.commit()
+
+    class PagedClient(FakeClient):
+        async def get_library_items(self, library_id, limit=500, page=0):
+            self.calls["get_library_items"].append((library_id, limit, page))
+            start = page * limit
+            end = min(start + limit, 1201)
+            return {
+                "results": [media_item_row(id=f"book-{i}") for i in range(start, end)],
+                "total": 1201,
+            }
+
+    client = PagedClient()
+    monitor = HistoryMonitor(client)
+    assert asyncio.run(monitor.sync_recent_items(db, [library])) == 1201
+    assert db.query(MediaItem).count() == 1201
+    assert client.calls["get_library_items"] == [
+        ("lib-1", 500, 0),
+        ("lib-1", 500, 1),
+        ("lib-1", 500, 2),
+    ]
+    db.close()
+
+
+def test_full_history_sync_imports_20000_sessions_then_uses_one_incremental_page():
+    db = make_db()
+
+    class PagedClient(FakeClient):
+        async def get_user_listening_sessions(self, user_id, items_per_page=50, page=0):
+            self.calls["get_user_listening_sessions"].append((user_id, items_per_page, page))
+            start = page * items_per_page
+            stop = min(start + items_per_page, 20000)
+            return {
+                "sessions": [history_row(id=f"session-{i}") for i in range(start, stop)],
+                "total": 20000,
+            }
+
+    client = PagedClient(users=users_payload(user_row()))
+    monitor = HistoryMonitor(client)
+
+    with patch("absulli.monitors.history.time.monotonic", return_value=1000):
+        assert asyncio.run(monitor.poll(db)) == 20000
+        assert monitor._last_full_history_sync["user-1"] == 1000
+        assert db.query(ListeningHistory).count() == 20000
+        assert asyncio.run(monitor.poll(db)) == 0
+
+    assert client.calls["get_user_listening_sessions"] == [
+        ("user-1", 1000, page) for page in range(20)
+    ] + [("user-1", 1000, 0)]
     db.close()

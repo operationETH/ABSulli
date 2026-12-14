@@ -319,15 +319,22 @@ def normalize_library_payload(payload: dict[str, Any] | list[Any]) -> list[dict[
     normalized = []
     for row in rows:
         if isinstance(row, dict):
-            normalized.append(
-                {
-                    "abs_library_id": safe_text(row.get("id") or ""),
-                    "name": safe_text(row.get("name") or "Unknown"),
-                    "media_type": safe_text(row.get("mediaType") or row.get("type") or "unknown"),
-                    "item_count": int(row.get("numItems") or row.get("itemCount") or row.get("items") or 0),
-                    "display_order": int(row.get("displayOrder") or 0),
-                }
-            )
+            library = {
+                "abs_library_id": safe_text(row.get("id") or ""),
+                "name": safe_text(row.get("name") or "Unknown"),
+                "media_type": safe_text(row.get("mediaType") or row.get("type") or "unknown"),
+                "display_order": int(row.get("displayOrder") or 0),
+            }
+            for count_key in ("numItems", "itemCount", "items"):
+                count = row.get(count_key)
+                if count is None or isinstance(count, (dict, list)):
+                    continue
+                try:
+                    library["item_count"] = max(int(count), 0)
+                except (ValueError, TypeError):
+                    pass
+                break
+            normalized.append(library)
     return [row for row in normalized if row["abs_library_id"]]
 
 

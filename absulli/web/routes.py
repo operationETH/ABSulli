@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 
 from absulli import __version__
 from absulli.core.config import get_settings
+from absulli.core.abs_url import validate_abs_url
+from absulli.core.setup_rate_limit import setup_connection_retry_after
 from absulli.core.time import utcnow
 from absulli.core.cover_cache import (
     COVER_CACHE_CONTROL,
@@ -34,6 +36,7 @@ from absulli.monitors.history import remember_deleted_history_sessions
 from absulli.monitors.scheduler import AbsulliScheduler
 from absulli.core.security import (
     clear_csrf_cookie,
+    client_key,
     clear_login_failures,
     clear_session_cookie,
     clamp_image_dimension,
@@ -383,15 +386,22 @@ async def setup_test_connection(request: Request):
     if settings.abs_api_key_from_env:
         abs_api_key = settings.effective_abs_api_key
 
-    if not abs_url.startswith(("http://", "https://")):
-        return JSONResponse(
-            {"ok": False, "message": "Audiobookshelf URL must start with http:// or https://."},
-            status_code=400,
-        )
+    try:
+        abs_url = validate_abs_url(abs_url)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
     if not abs_api_key or abs_api_key == "change_me":
         return JSONResponse(
             {"ok": False, "message": "Audiobookshelf API key is required."},
             status_code=400,
+        )
+
+    retry_after = setup_connection_retry_after(client_key(request))
+    if retry_after:
+        return JSONResponse(
+            {"ok": False, "message": "Too many connection tests. Please try again shortly."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
         )
 
     try:
@@ -489,8 +499,10 @@ def setup_submit(
 
     admin_login_from_env = bool(settings.auth_password_from_env or settings.auth_password_hash_from_env)
 
-    if not abs_url.startswith(("http://", "https://")):
-        return render_error("Audiobookshelf URL must start with http:// or https://.")
+    try:
+        abs_url = validate_abs_url(abs_url)
+    except ValueError as exc:
+        return render_error(str(exc))
     if not abs_api_key or abs_api_key == "change_me":
         return render_error("Audiobookshelf API key is required.")
     if not admin_login_from_env:
@@ -632,7 +644,11 @@ async def item_cover(
     db: Session = Depends(get_db),
 ):
     item_id = validate_cover_id(item_id, "item")
-    if not media_item_exists(db, item_id):
+    try:
+        item_found = media_item_exists(db, item_id)
+    finally:
+        db.close()
+    if not item_found:
         raise HTTPException(status_code=404, detail="Cover not found")
 
     width = clamp_image_dimension(width, default=300) or 300
@@ -717,15 +733,19 @@ async def author_cover_by_name(
         return cached_response
 
     try:
+        library_ids = [
+            row[0]
+            for row in (
+                db.query(Library.abs_library_id)
+                .filter(Library.is_active.is_(True))
+                .all()
+            )
+        ]
+    finally:
+        db.close()
+
+    try:
         async with AudiobookshelfClient(settings) as client:
-            library_ids = [
-                row[0]
-                for row in (
-                    db.query(Library.abs_library_id)
-                    .filter(Library.is_active.is_(True))
-                    .all()
-                )
-            ]
             author_payload = await client.find_author_in_libraries(author_name, library_ids)
             author_id = author_payload_value(author_payload, "id", "authorId", "_id", "asin")
             if not author_id:
@@ -772,7 +792,11 @@ async def author_cover(
     db: Session = Depends(get_db),
 ):
     author_id = validate_cover_id(author_id, "author")
-    if not author_exists(db, author_id):
+    try:
+        author_found = author_exists(db, author_id)
+    finally:
+        db.close()
+    if not author_found:
         raise HTTPException(status_code=404, detail="Author image not found")
 
     width = clamp_image_dimension(width, default=420) or 420
